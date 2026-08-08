@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kunchenguid/treehouse/internal/git"
@@ -34,6 +35,10 @@ type WorktreeStatus struct {
 	LeaseHolder string
 	// LeasedAt records when the current lease was acquired.
 	LeasedAt time.Time
+	// HolderGone reports that a leased worktree's recorded holder process is
+	// provably dead. It is never set for leases without recorded holder
+	// identity, which cannot be verified and are treated as live.
+	HolderGone bool
 }
 
 // LeaseInfo is the stable machine-readable identity of one lease acquisition.
@@ -114,6 +119,7 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 		state = healState(state)
 
 		// Try to find an available worktree (clean, not in-use, not leased)
+		unlanded := 0
 		for i, wt := range state.Worktrees {
 			if wt.Destroying || wt.Leased || ownerAlive(wt) {
 				continue
@@ -124,6 +130,16 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			}
 			dirty, _ := git.IsDirty(wt.Path)
 			if dirty {
+				continue
+			}
+			// A clean slot can still hold committed-but-unlanded work, e.g.
+			// when its owner process died before the commits landed. Resetting
+			// would make those commits unreachable, so only reuse a slot whose
+			// HEAD is already contained in the ref the reset targets, and fail
+			// closed when that cannot be verified.
+			merged, err := git.IsHeadMergedIntoBranch(wt.Path, repoRoot, branch)
+			if err != nil || !merged {
+				unlanded++
 				continue
 			}
 			// Found an available one — reset it
@@ -143,6 +159,9 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 
 		// No available worktree — create new if pool allows
 		if len(state.Worktrees) >= poolSize {
+			if unlanded > 0 {
+				return fmt.Errorf("all %d worktrees are in use, dirty, or hold unlanded commits (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
+			}
 			return fmt.Errorf("all %d worktrees are in use or dirty (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
 		}
 
@@ -206,6 +225,17 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 		wt.LeaseID = leaseID
 		wt.LeaseHolder = opts.leaseHolder
 		wt.LeasedAt = time.Now()
+		// Record the acquiring process identity so a lease whose holder is
+		// provably dead can be surfaced by status and reclaimed by prune. If
+		// the identity cannot be determined, leave it unset and the lease keeps
+		// the legacy never-expires semantics.
+		wt.HolderPID = 0
+		wt.HolderStartedAt = 0
+		pid := int32(os.Getpid())
+		if startedAt, ok := process.StartedAt(pid); ok {
+			wt.HolderPID = pid
+			wt.HolderStartedAt = startedAt
+		}
 		// A lease is process-independent, so it carries no owner reservation.
 		wt.OwnerPID = 0
 		wt.OwnerStartedAt = 0
@@ -217,6 +247,17 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 // ErrLeasePreconditionFailed reports that a conditional release no longer
 // identifies the worktree's current lease.
 var ErrLeasePreconditionFailed = errors.New("lease precondition failed")
+
+// ErrWorktreeProcessesSurvived reports that a release found processes still
+// running inside the worktree after caller-side termination, so the reset was
+// refused and the slot kept its reservation.
+var ErrWorktreeProcessesSurvived = errors.New("worktree processes still running after termination")
+
+// findTerminableProcesses is stubbed in tests. The release re-scan uses the
+// terminable set — not the raw in-use scan — so that, like termination itself,
+// it exempts the calling process and its ancestors; a `return` run from inside
+// the worktree must not refuse because of the caller's own shell.
+var findTerminableProcesses = process.FindTerminableProcesses
 
 // ReleasePreconditions optionally constrain a release to the current lease.
 // Pointer fields distinguish an omitted condition from an expected empty value.
@@ -272,6 +313,23 @@ func ReleaseConditional(poolDir, worktreePath string, preconditions ReleasePreco
 			if err := beforeReset(); err != nil {
 				return err
 			}
+		}
+		// Mirror destroy's post-termination re-scan (see executeDestroy):
+		// never reset a worktree that still has live processes in it. Anything
+		// found here either survived caller-side termination or started after
+		// the scan that chose the kill targets; resetting under a live writer
+		// would hand a contaminated slot back to the pool. The reservation is
+		// kept so the caller can stop the processes and retry.
+		survivors, err := findTerminableProcesses(worktreePath)
+		if err != nil {
+			return fmt.Errorf("could not verify worktree processes stopped: %w", err)
+		}
+		if len(survivors) > 0 {
+			names := make([]string, len(survivors))
+			for i, p := range survivors {
+				names[i] = p.String()
+			}
+			return fmt.Errorf("%w in %s: %s", ErrWorktreeProcessesSurvived, worktreePath, strings.Join(names, ", "))
 		}
 		if err := git.ResetWorktree(worktreePath, branch); err != nil {
 			return err
@@ -353,6 +411,7 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 				ws.LeaseID = wt.LeaseID
 				ws.LeaseHolder = wt.LeaseHolder
 				ws.LeasedAt = wt.LeasedAt
+				ws.HolderGone = !leaseHolderAlive(wt)
 			} else if ownerAlive(wt) {
 				ws.Status = StatusInUse
 			} else if len(procs) > 0 {
@@ -409,6 +468,27 @@ func ownerAlive(wt WorktreeEntry) bool {
 	return ok && startedAt == wt.OwnerStartedAt
 }
 
+// leaseHolderAlive reports whether the process that acquired wt's lease may
+// still be alive. Missing holder identity (state written before holder
+// tracking, or conservatively recovered state) cannot be verified and is
+// treated as alive, so those leases keep their legacy never-expires semantics.
+func leaseHolderAlive(wt WorktreeEntry) bool {
+	if wt.HolderPID == 0 || wt.HolderStartedAt == 0 {
+		return true
+	}
+	startedAt, ok := process.StartedAt(wt.HolderPID)
+	return ok && startedAt == wt.HolderStartedAt
+}
+
+// leaseProtected reports whether a durable lease still shields wt from prune.
+// A lease whose recorded holder is provably dead no longer blocks reclamation;
+// the worktree instead flows through prune's normal clean+merged safety checks,
+// which keep dirty or unlanded trees untouched. Acquire never hands out a
+// leased worktree, dead holder or not: reclamation happens through prune only.
+func leaseProtected(wt WorktreeEntry) bool {
+	return wt.Leased && leaseHolderAlive(wt)
+}
+
 func reserveOwner(wt *WorktreeEntry) error {
 	pid := int32(os.Getpid())
 	startedAt, ok := process.StartedAt(pid)
@@ -426,6 +506,8 @@ func clearLease(wt *WorktreeEntry) {
 	wt.LeaseID = ""
 	wt.LeaseHolder = ""
 	wt.LeasedAt = time.Time{}
+	wt.HolderPID = 0
+	wt.HolderStartedAt = 0
 }
 
 func sameDestroyReservation(current, reserved WorktreeEntry) bool {

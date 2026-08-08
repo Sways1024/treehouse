@@ -30,6 +30,7 @@ type statusJSONWorktree struct {
 	LeaseID     string              `json:"lease_id"`
 	LeaseHolder string              `json:"lease_holder"`
 	LeasedAt    *time.Time          `json:"leased_at"`
+	HolderGone  bool                `json:"holder_gone"`
 	Processes   []statusJSONProcess `json:"processes"`
 }
 
@@ -93,8 +94,15 @@ var statusCmd = &cobra.Command{
 			// "%-4s  %-11s  " = 4 + 2 + 11 + 2 = 19 chars before path
 			statusPad := strings.Repeat(" ", statusWidth-len(wt.Status))
 			line := fmt.Sprintf("%-4s  %s%s  %s", wt.Name, status, statusPad, ui.PrettyPath(wt.Path))
-			if wt.Status == pool.StatusLeased && wt.LeaseHolder != "" {
-				line += fmt.Sprintf("  (held by %s)", wt.LeaseHolder)
+			if wt.Status == pool.StatusLeased {
+				switch {
+				case wt.HolderGone && wt.LeaseHolder != "":
+					line += fmt.Sprintf("  (held by %s; holder gone)", wt.LeaseHolder)
+				case wt.HolderGone:
+					line += "  (holder gone)"
+				case wt.LeaseHolder != "":
+					line += fmt.Sprintf("  (held by %s)", wt.LeaseHolder)
+				}
 			}
 			fmt.Fprintln(os.Stdout, line)
 
@@ -124,6 +132,7 @@ func writeStatusJSON(worktrees []pool.WorktreeStatus) error {
 			Status:      wt.Status,
 			LeaseID:     wt.LeaseID,
 			LeaseHolder: wt.LeaseHolder,
+			HolderGone:  wt.HolderGone,
 			Processes:   make([]statusJSONProcess, 0, len(wt.Processes)),
 		}
 		if !wt.LeasedAt.IsZero() {

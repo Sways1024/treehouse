@@ -4,15 +4,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/kunchenguid/treehouse/internal/git"
 )
 
 type Config struct {
-	MaxTrees int    `toml:"max_trees"`
-	Root     string `toml:"root"`
-	Hooks    Hooks  `toml:"hooks,omitempty"`
+	MaxTrees              int    `toml:"max_trees"`
+	Root                  string `toml:"root"`
+	GitNetworkTimeoutSecs int    `toml:"git_network_timeout_secs"`
+	Hooks                 Hooks  `toml:"hooks,omitempty"`
 }
 
 type Hooks struct {
@@ -22,8 +24,16 @@ type Hooks struct {
 
 func DefaultConfig() Config {
 	return Config{
-		MaxTrees: 16,
+		MaxTrees:              16,
+		GitNetworkTimeoutSecs: int(git.DefaultNetworkTimeout / time.Second),
 	}
+}
+
+// applyGitTimeouts pushes the configured network timeout into the git
+// package. Load and LoadGlobal are the single choke point every command goes
+// through, so calling it here bounds git subprocesses process-wide.
+func applyGitTimeouts(cfg Config) {
+	git.SetTimeouts(time.Duration(cfg.GitNetworkTimeoutSecs)*time.Second, 0)
 }
 
 func Load(repoRoot string) (Config, error) {
@@ -51,6 +61,7 @@ func Load(repoRoot string) (Config, error) {
 		}
 	}
 
+	applyGitTimeouts(cfg)
 	return cfg, nil
 }
 
@@ -66,6 +77,7 @@ func LoadGlobal() (Config, error) {
 	if hasUserConfig {
 		cfg = userCfg
 	}
+	applyGitTimeouts(cfg)
 	return cfg, nil
 }
 

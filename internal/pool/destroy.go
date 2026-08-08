@@ -442,7 +442,7 @@ func executeDestroy(poolDir string, removable []DestroyTarget, repoRoot, default
 			}
 
 			if current.hasClass(DestroyInUse) {
-				if _, err := terminateWorktreeProcesses(path, destroyGracePeriod); err != nil {
+				if _, _, err := terminateWorktreeProcesses(path, destroyGracePeriod); err != nil {
 					restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
 					current.Detail = "could not terminate worktree processes: " + err.Error()
 					skips = append(skips, DestroySkip{Target: current})

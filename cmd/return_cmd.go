@@ -74,6 +74,9 @@ var returnCmd = &cobra.Command{
 			fmt.Fprintln(os.Stderr, "🌳 Aborted.")
 			return nil
 		}
+		if errors.Is(err, pool.ErrWorktreeProcessesSurvived) {
+			return fmt.Errorf("worktree not returned — %w; the slot is still held, stop those processes and rerun 'treehouse return %s'", err, wtPath)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to return worktree: %w", err)
 		}

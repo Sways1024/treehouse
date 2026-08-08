@@ -1,11 +1,14 @@
 package git
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRepoRootFromCommonGitDirHandlesForwardSlashPath(t *testing.T) {
@@ -98,6 +101,97 @@ func TestRemoveCleanWorktreeRejectsDirtyWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(dirtyPath); err != nil {
 		t.Fatalf("expected dirty worktree to remain: %v", err)
+	}
+}
+
+// shimSlowGit puts a fake `git` on PATH that stalls for a few seconds,
+// simulating a stuck git subprocess.
+func shimSlowGit(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("PATH shim script requires a POSIX shell")
+	}
+	shimDir := t.TempDir()
+	script := "#!/bin/sh\nexec >/dev/null 2>&1\nPATH=/usr/bin:/bin\nsleep 3\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir)
+}
+
+// setTestTimeouts overrides the package timeout tiers for one test.
+func setTestTimeouts(t *testing.T, network, local time.Duration) {
+	t.Helper()
+	oldNetwork, oldLocal := networkTimeout, localTimeout
+	t.Cleanup(func() {
+		networkTimeout, localTimeout = oldNetwork, oldLocal
+	})
+	SetTimeouts(network, local)
+}
+
+func TestRunGitTimesOutAndPrintsHeartbeat(t *testing.T) {
+	shimSlowGit(t)
+	setTestTimeouts(t, time.Minute, 250*time.Millisecond)
+
+	var heartbeats bytes.Buffer
+	oldInterval, oldOutput := heartbeatInterval, heartbeatOutput
+	heartbeatInterval, heartbeatOutput = 20*time.Millisecond, &heartbeats
+	t.Cleanup(func() {
+		heartbeatInterval, heartbeatOutput = oldInterval, oldOutput
+	})
+
+	_, err := runGit(t.TempDir(), "status")
+	if err == nil {
+		t.Fatal("expected stalled git to time out")
+	}
+	if !strings.Contains(err.Error(), "git status timed out after") {
+		t.Fatalf("expected timeout error naming the command, got: %v", err)
+	}
+	if !strings.Contains(heartbeats.String(), "🌳 still running 'git status' (") {
+		t.Fatalf("expected heartbeat output, got: %q", heartbeats.String())
+	}
+}
+
+func TestRunGitNetworkUsesNetworkTimeout(t *testing.T) {
+	shimSlowGit(t)
+	setTestTimeouts(t, 250*time.Millisecond, time.Minute)
+
+	_, err := runGitNetwork(t.TempDir(), "fetch", "origin")
+	if err == nil {
+		t.Fatal("expected stalled fetch to time out")
+	}
+	if !strings.Contains(err.Error(), "git fetch origin timed out after") {
+		t.Fatalf("expected timeout error naming the command, got: %v", err)
+	}
+}
+
+func TestRunGitTimeoutHintsAtStaleIndexLock(t *testing.T) {
+	shimSlowGit(t)
+	setTestTimeouts(t, time.Minute, 250*time.Millisecond)
+
+	repoDir := t.TempDir()
+	mainLock := filepath.Join(repoDir, ".git", "index.lock")
+	worktreeLock := filepath.Join(repoDir, ".git", "worktrees", "wt", "index.lock")
+	for _, lock := range []string{mainLock, worktreeLock} {
+		if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lock, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, err := runGit(repoDir, "checkout", "--detach")
+	if err == nil {
+		t.Fatal("expected stalled git to time out")
+	}
+	if !strings.Contains(err.Error(), "check for a stale index.lock under") {
+		t.Fatalf("expected stale index.lock hint, got: %v", err)
+	}
+	for _, lock := range []string{mainLock, worktreeLock} {
+		if !strings.Contains(err.Error(), lock) {
+			t.Fatalf("expected hint to name %s, got: %v", lock, err)
+		}
 	}
 }
 

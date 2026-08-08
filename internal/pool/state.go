@@ -31,6 +31,14 @@ type WorktreeEntry struct {
 	LeaseHolder string `json:"lease_holder,omitempty"`
 	// LeasedAt records when the lease was taken.
 	LeasedAt time.Time `json:"leased_at,omitempty,omitzero"`
+	// HolderPID and HolderStartedAt record the process identity that acquired
+	// the current lease. They do NOT make the lease process-derived; they exist
+	// only so a lease whose holder is provably dead can be surfaced by status
+	// and reclaimed by prune. Zero values - state written before holder
+	// tracking, or conservatively recovered state - mean holder liveness cannot
+	// be verified, and the lease keeps its legacy never-expires semantics.
+	HolderPID       int32 `json:"holder_pid,omitempty"`
+	HolderStartedAt int64 `json:"holder_started_at,omitempty"`
 }
 
 func newLeaseID() (string, error) {

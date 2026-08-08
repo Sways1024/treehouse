@@ -1,12 +1,46 @@
 package git
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// DefaultNetworkTimeout bounds git operations that wait on a remote
+// (fetch, ls-remote). Configurable via git_network_timeout_secs.
+const DefaultNetworkTimeout = 120 * time.Second
+
+var (
+	networkTimeout = DefaultNetworkTimeout
+	// localTimeout generously bounds git operations that only touch local
+	// disk; they normally finish in milliseconds and only stall on a stuck
+	// lock or broken filesystem.
+	localTimeout = 60 * time.Second
+)
+
+// Heartbeat knobs, injectable for tests.
+var (
+	heartbeatInterval           = 10 * time.Second
+	heartbeatOutput   io.Writer = os.Stderr
+)
+
+// SetTimeouts overrides the git subprocess timeouts. Non-positive values keep
+// the current setting. Call once at startup before git operations run.
+func SetTimeouts(network, local time.Duration) {
+	if network > 0 {
+		networkTimeout = network
+	}
+	if local > 0 {
+		localTimeout = local
+	}
+}
 
 func FindRepoRoot() (string, error) {
 	return runGit("", "rev-parse", "--show-toplevel")
@@ -157,7 +191,7 @@ func Fetch(repoRoot string) error {
 	if !HasRemote(repoRoot, "origin") {
 		return nil
 	}
-	_, err := runGit(repoRoot, "fetch", "origin")
+	_, err := runGitNetwork(repoRoot, "fetch", "origin")
 	return err
 }
 
@@ -219,7 +253,7 @@ func refCommit(repoRoot, ref string) (string, error) {
 }
 
 func remoteDefaultBranch(repoRoot, remote string) (string, string, error) {
-	out, err := runGit(repoRoot, "ls-remote", "--symref", remote, "HEAD")
+	out, err := runGitNetwork(repoRoot, "ls-remote", "--symref", remote, "HEAD")
 	if err != nil {
 		return "", "", err
 	}
@@ -257,18 +291,27 @@ func IsHeadMergedIntoDefault(repoRoot, worktreePath string) (bool, string, error
 	return merged, ref, err
 }
 
+// IsHeadMergedIntoBranch reports whether worktreePath's HEAD is an ancestor of
+// the ref a reset of branch would move the worktree to (see branchRef). It is
+// the safety predicate for reusing a pooled worktree: if HEAD is not contained
+// in the reset target, resetting would make committed work unreachable.
+func IsHeadMergedIntoBranch(worktreePath, repoRoot, branch string) (bool, error) {
+	return IsHeadMergedIntoRef(worktreePath, branchRef(repoRoot, branch))
+}
+
 // IsHeadMergedIntoRef reports whether worktreePath's HEAD is an ancestor of ref.
 func IsHeadMergedIntoRef(worktreePath, ref string) (bool, error) {
-	cmd := exec.Command("git", "merge-base", "--is-ancestor", "HEAD", ref)
-	cmd.Dir = worktreePath
-	out, err := cmd.CombinedOutput()
+	_, err := execGit(worktreePath, localTimeout, "merge-base", "--is-ancestor", "HEAD", ref)
 	if err == nil {
 		return true, nil
 	}
-	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-		return false, nil
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("git merge-base --is-ancestor HEAD %s: %s", ref, strings.TrimSpace(string(exitErr.Stderr)))
 	}
-	return false, fmt.Errorf("git merge-base --is-ancestor HEAD %s: %s", ref, strings.TrimSpace(string(out)))
+	return false, fmt.Errorf("git merge-base --is-ancestor HEAD %s: %v", ref, err)
 }
 
 // IsDirty reports tracked or untracked changes, ignoring status.showUntrackedFiles.
@@ -285,12 +328,19 @@ func ShortHash(s string) string {
 	return fmt.Sprintf("%x", h[:3])
 }
 
+// runGit runs a local git operation under the local timeout tier.
 func runGit(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	out, err := cmd.Output()
+	return runGitTimeout(dir, localTimeout, args...)
+}
+
+// runGitNetwork runs a git operation that waits on a remote under the
+// configurable network timeout tier.
+func runGitNetwork(dir string, args ...string) (string, error) {
+	return runGitTimeout(dir, networkTimeout, args...)
+}
+
+func runGitTimeout(dir string, timeout time.Duration, args ...string) (string, error) {
+	out, err := execGit(dir, timeout, args...)
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
@@ -298,4 +348,133 @@ func runGit(dir string, args ...string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// execGit runs git bounded by timeout, printing a heartbeat to stderr while
+// the command is still running. Output semantics match (*exec.Cmd).Output:
+// stdout is returned and stderr is captured into *exec.ExitError.Stderr.
+// On timeout it returns an error naming the command and elapsed time, with a
+// hint when a stale index.lock is present.
+func execGit(dir string, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	setupCancel(cmd)
+
+	start := time.Now()
+	stopHeartbeat := startHeartbeat(args, start)
+	out, err := cmd.Output()
+	stopHeartbeat()
+
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return nil, timeoutError(dir, args, time.Since(start))
+	}
+	return out, err
+}
+
+// startHeartbeat prints a progress line to stderr each time the running git
+// command crosses another heartbeatInterval, so a slow operation is visible
+// instead of an apparent hang. The returned func stops the heartbeat and
+// waits for the goroutine to exit.
+func startHeartbeat(args []string, start time.Time) func() {
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				fmt.Fprintf(heartbeatOutput, "🌳 still running 'git %s' (%ds)...\n",
+					strings.Join(args, " "), int(time.Since(start).Seconds()))
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-finished
+	}
+}
+
+func timeoutError(dir string, args []string, elapsed time.Duration) error {
+	msg := fmt.Sprintf("git %s timed out after %s", strings.Join(args, " "), elapsed.Round(time.Second))
+	if locks := staleIndexLocks(dir); len(locks) > 0 {
+		msg += fmt.Sprintf("; check for a stale index.lock under %s", strings.Join(locks, ", "))
+	}
+	return errors.New(msg)
+}
+
+// staleIndexLocks returns existing index.lock paths under the repository's
+// common git dir and its linked worktrees. It resolves the git dir from disk
+// instead of shelling out, because git itself may be the thing that is stuck.
+func staleIndexLocks(dir string) []string {
+	common := findGitCommonDir(dir)
+	if common == "" {
+		return nil
+	}
+	var locks []string
+	lock := filepath.Join(common, "index.lock")
+	if _, err := os.Stat(lock); err == nil {
+		locks = append(locks, lock)
+	}
+	matches, _ := filepath.Glob(filepath.Join(common, "worktrees", "*", "index.lock"))
+	locks = append(locks, matches...)
+	return locks
+}
+
+// findGitCommonDir walks up from dir to the nearest .git entry and resolves
+// it to the common git dir, following linked-worktree .git files.
+func findGitCommonDir(dir string) string {
+	if dir == "" {
+		var err error
+		if dir, err = os.Getwd(); err != nil {
+			return ""
+		}
+	}
+	for cur := dir; ; {
+		gitPath := filepath.Join(cur, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if info.IsDir() {
+				return gitPath
+			}
+			return commonDirFromGitFile(gitPath)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+// commonDirFromGitFile resolves a linked worktree's .git file
+// ("gitdir: <path>") to the owning repository's common git dir.
+func commonDirFromGitFile(gitFile string) string {
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return ""
+	}
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitDir = filepath.FromSlash(strings.TrimSpace(gitDir))
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(filepath.Dir(gitFile), gitDir)
+	}
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		common := filepath.FromSlash(strings.TrimSpace(string(data)))
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(gitDir, common)
+		}
+		return filepath.Clean(common)
+	}
+	return filepath.Clean(gitDir)
 }

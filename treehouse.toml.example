@@ -5,6 +5,10 @@
 # Maximum number of worktrees in the pool
 max_trees = 16
 
+# Timeout in seconds for git operations that talk to the network
+# (fetch, ls-remote). Local git operations use a fixed 60s bound.
+git_network_timeout_secs = 120
+
 # Lifecycle hooks are ignored in repo-level config for safety.
 # Each list runs sequentially in the worktree directory via the OS shell.
 # Failures are logged and do not fail the operation.

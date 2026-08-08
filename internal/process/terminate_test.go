@@ -12,7 +12,7 @@ func TestFilterProtectedProcesses_SkipsCurrentProcessAndAncestors(t *testing.T) 
 		{PID: 300, Name: "server"},
 	}
 
-	filtered := filterProtectedProcesses(procs, 200, func(pid int32) (int32, error) {
+	filtered, err := filterProtectedProcesses(procs, 200, func(pid int32) (int32, error) {
 		switch pid {
 		case 200:
 			return 100, nil
@@ -25,6 +25,9 @@ func TestFilterProtectedProcesses_SkipsCurrentProcessAndAncestors(t *testing.T) 
 		}
 	})
 
+	if err != nil {
+		t.Fatalf("filterProtectedProcesses: %v", err)
+	}
 	if len(filtered) != 1 {
 		t.Fatalf("expected 1 process after filtering, got %d", len(filtered))
 	}
@@ -36,21 +39,27 @@ func TestFilterProtectedProcesses_SkipsCurrentProcessAndAncestors(t *testing.T) 
 	}
 }
 
-func TestFilterProtectedProcesses_SkipsTerminationWhenParentLookupFails(t *testing.T) {
+func TestFilterProtectedProcesses_ErrorsWhenParentLookupFails(t *testing.T) {
 	procs := []ProcessInfo{
 		{PID: 100, Name: "shell"},
 		{PID: 200, Name: "treehouse"},
 		{PID: 300, Name: "server"},
 	}
 
-	filtered := filterProtectedProcesses(procs, 200, func(pid int32) (int32, error) {
+	filtered, err := filterProtectedProcesses(procs, 200, func(pid int32) (int32, error) {
 		if pid == 200 {
 			return 0, errors.New("cannot inspect parent")
 		}
 		return 0, nil
 	})
 
+	// Failing to walk the ancestry must stay fail-safe (nothing terminated),
+	// but loudly: callers need to distinguish "nothing to kill" from "the
+	// filter gave up".
+	if err == nil {
+		t.Fatal("expected an error when parent lookup fails")
+	}
 	if len(filtered) != 0 {
-		t.Fatalf("expected no processes after filtering, got %+v", filtered)
+		t.Fatalf("expected no processes after failed filtering, got %+v", filtered)
 	}
 }

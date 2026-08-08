@@ -607,14 +607,31 @@ func TestLeasedWorktreeSkippedByGetAndPrune(t *testing.T) {
 		t.Fatalf("get handed out the leased worktree %s", leasedPath)
 	}
 
-	// prune must never remove the leased worktree, even with no process inside.
+	// The CLI process that took the lease has exited, so the recorded holder
+	// is provably gone; status surfaces the expired lease instead of hiding it.
+	statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status")
+	if code != 0 {
+		t.Fatalf("status failed (code %d): %s", code, statusErr)
+	}
+	if !strings.Contains(statusOut, "holder gone") {
+		t.Fatalf("expected status to surface the dead lease holder, got:\n%s", statusOut)
+	}
+
+	// Even with its holder gone, a lease still protects resumable work: give
+	// the leased tree an unlanded commit and prune must keep it.
+	if err := os.WriteFile(filepath.Join(leasedPath, "unlanded.txt"), []byte("unlanded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, leasedPath, "add", ".")
+	gitCmd(t, leasedPath, "commit", "-m", "unlanded work")
+
 	pruneOut, pruneErr, code := runTreehouse(t, repoDir, homeDir, nil, "prune", "--yes")
 	if code != 0 {
 		t.Fatalf("prune --yes failed (code %d): %s", code, pruneErr)
 	}
 	prettyLeased := "~" + leasedPath[len(homeDir):]
-	if strings.Contains(pruneOut, prettyLeased) {
-		t.Fatalf("prune listed the leased worktree %s:\n%s", prettyLeased, pruneOut)
+	if !strings.Contains(pruneOut, "unmerged") || !strings.Contains(pruneOut, prettyLeased) {
+		t.Fatalf("expected prune to keep and report the unlanded leased worktree %s, got:\n%s", prettyLeased, pruneOut)
 	}
 	if _, err := os.Stat(leasedPath); err != nil {
 		t.Fatalf("prune removed leased worktree %s: %v", leasedPath, err)
@@ -982,6 +999,73 @@ func TestReturnFromInsideWorktreeDoesNotTerminateCaller(t *testing.T) {
 	}
 	if strings.Contains(returnErr, "Terminated lingering processes") && strings.Contains(returnErr, "treehouse") {
 		t.Fatalf("return should not terminate its own process chain: %s", returnErr)
+	}
+}
+
+func TestReturnNeverResetsWorktreeWithSurvivingProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test spawns a TERM-ignoring sh process")
+	}
+	repoDir, homeDir := setupTestRepo(t)
+	env := []string{"SHELL=" + exitShellBin}
+
+	_, getErr, code := runTreehouse(t, repoDir, homeDir, env, "get")
+	if code != 0 {
+		t.Fatalf("get failed (code %d): %s", code, getErr)
+	}
+	wtPath := extractWorktreePath(getErr, homeDir)
+	if wtPath == "" {
+		t.Fatal("could not extract worktree path")
+	}
+
+	// A sentinel file that only survives if return skips the reset.
+	sentinel := filepath.Join(wtPath, "survivor-scratch.txt")
+	if err := os.WriteFile(sentinel, []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A TERM-ignoring process living in the worktree, so return has to
+	// escalate to SIGKILL and then prove the worktree is quiet.
+	holdout := exec.Command("sh", "-c", "trap '' TERM; sleep 60")
+	holdout.Dir = wtPath
+	if err := holdout.Start(); err != nil {
+		t.Skipf("cannot start sh: %v", err)
+	}
+	reaped := make(chan struct{})
+	go func() {
+		_ = holdout.Wait()
+		close(reaped)
+	}()
+	t.Cleanup(func() {
+		_ = holdout.Process.Kill()
+		<-reaped
+	})
+
+	// Give the OS a moment to record the process cwd.
+	time.Sleep(200 * time.Millisecond)
+
+	_, returnErr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force", wtPath)
+	if code == 0 {
+		// A clean return may only happen once the holdout is actually gone
+		// and the worktree really was reset.
+		select {
+		case <-reaped:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("return succeeded while the worktree process was still running: %s", returnErr)
+		}
+		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+			t.Fatalf("return succeeded without resetting the worktree (stat err: %v): %s", err, returnErr)
+		}
+		return
+	}
+
+	// Otherwise return must refuse explicitly, naming the survivors, and must
+	// not have reset the worktree underneath them.
+	if !strings.Contains(returnErr, "still running") {
+		t.Fatalf("expected explicit refusal naming surviving processes, got (code %d): %s", code, returnErr)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("refused return must leave the worktree unreset: %v\n%s", err, returnErr)
 	}
 }
 
@@ -1991,5 +2075,35 @@ func TestEnterPrintPathPrintsOnlyPathToStdout(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(path, "README.md")); err != nil {
 		t.Errorf("printed path is not a valid worktree: %s (%v)", path, err)
+	}
+}
+
+// TestGetSpawnsLoginShell verifies the subshell receives the -l flag so the
+// user's login profile chain (PATH, prompt, completions) is loaded.
+func TestGetSpawnsLoginShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("login shell flag applies to Unix shells only")
+	}
+
+	repoDir, homeDir := setupTestRepo(t)
+
+	scriptDir := t.TempDir()
+	argvFile := filepath.Join(scriptDir, "argv")
+	script := filepath.Join(scriptDir, "record-shell")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"$@\" > \""+argvFile+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{"SHELL=" + script}
+	if _, getErr, code := runTreehouse(t, repoDir, homeDir, env, "get"); code != 0 {
+		t.Fatalf("treehouse get failed (code %d): %s", code, getErr)
+	}
+
+	argv, err := os.ReadFile(argvFile)
+	if err != nil {
+		t.Fatalf("recorder shell was not invoked: %v", err)
+	}
+	if strings.TrimSpace(string(argv)) != "-l" {
+		t.Errorf("expected shell argv to be exactly -l, got: %q", string(argv))
 	}
 }
