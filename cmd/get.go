@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,7 +105,12 @@ func getRunE(cmd *cobra.Command, args []string) error {
 	killLingeringProcesses(wtPath)
 
 	if err := pool.Release(poolDir, wtPath); err != nil {
-		fmt.Fprintf(os.Stderr, "🌳 Warning: failed to clean worktree: %v\n", err)
+		if errors.Is(err, pool.ErrWorktreeProcessesSurvived) {
+			fmt.Fprintf(os.Stderr, "🌳 Worktree not returned: %v\n", err)
+			fmt.Fprintln(os.Stderr, "🌳 The slot is still held. Stop those processes, then run 'treehouse return' to release it.")
+		} else {
+			fmt.Fprintf(os.Stderr, "🌳 Warning: failed to clean worktree: %v\n", err)
+		}
 	} else {
 		fmt.Fprintln(os.Stderr, "🌳 Worktree returned to pool.")
 	}

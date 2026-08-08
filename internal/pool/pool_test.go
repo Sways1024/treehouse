@@ -184,6 +184,79 @@ func TestRelease_DoesNotDependOnCurrentWorkingDirectory(t *testing.T) {
 	}
 }
 
+func TestRelease_RefusesWhenWorktreeProcessesSurvive(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "home")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+	scratch := filepath.Join(wtPath, "scratch.txt")
+	if err := os.WriteFile(scratch, []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldFindTerminable := findTerminableProcesses
+	findTerminableProcesses = func(path string) ([]process.ProcessInfo, error) {
+		if path == wtPath {
+			return []process.ProcessInfo{{PID: 4242, Name: "writer"}}, nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		findTerminableProcesses = oldFindTerminable
+	})
+
+	err = Release(poolDir, wtPath)
+	if !errors.Is(err, ErrWorktreeProcessesSurvived) {
+		t.Fatalf("expected ErrWorktreeProcessesSurvived, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "writer (4242)") {
+		t.Fatalf("expected survivor list in error, got %v", err)
+	}
+
+	// The refused release must leave the slot held and the worktree unreset.
+	entry, err := FindByPath(poolDir, wtPath)
+	if err != nil {
+		t.Fatalf("FindByPath failed: %v", err)
+	}
+	if entry == nil || !entry.Leased {
+		t.Fatalf("expected worktree to remain leased after refused release, got %+v", entry)
+	}
+	if _, err := os.Stat(scratch); err != nil {
+		t.Fatalf("expected refused release to leave worktree contents intact: %v", err)
+	}
+}
+
+func TestRelease_ReleasesWhenNoWorktreeProcessesSurvive(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "home")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	oldFindTerminable := findTerminableProcesses
+	findTerminableProcesses = func(string) ([]process.ProcessInfo, error) {
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		findTerminableProcesses = oldFindTerminable
+	})
+
+	if err := Release(poolDir, wtPath); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+
+	entry, err := FindByPath(poolDir, wtPath)
+	if err != nil {
+		t.Fatalf("FindByPath failed: %v", err)
+	}
+	if entry == nil || entry.Leased {
+		t.Fatalf("expected lease cleared after release, got %+v", entry)
+	}
+}
+
 func TestList_RecoversDestroyingWorktreeWhenOwnerIsGone(t *testing.T) {
 	repoDir, poolDir := setupRepo(t)
 

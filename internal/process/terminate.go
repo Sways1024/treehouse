@@ -1,6 +1,7 @@
 package process
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -19,14 +20,13 @@ import (
 //
 // Returns the processes that were targeted and any of them still running when
 // the final wait timed out, so callers can refuse to reuse the worktree.
-// Errors only if the initial scan fails; individual kill failures (e.g.
-// process already gone) are swallowed.
+// Errors if the initial scan or the protected-process filter fails; individual
+// kill failures (e.g. process already gone) are swallowed.
 func TerminateWorktreeProcesses(worktreePath string, gracePeriod time.Duration) (targeted, survivors []ProcessInfo, err error) {
-	procs, err := FindProcessesInWorktree(worktreePath)
+	procs, err := FindTerminableProcesses(worktreePath)
 	if err != nil {
 		return nil, nil, err
 	}
-	procs = filterProtectedProcesses(procs, int32(os.Getpid()), parentPID)
 	if len(procs) == 0 {
 		return nil, nil, nil
 	}
@@ -51,7 +51,19 @@ func TerminateWorktreeProcesses(worktreePath string, gracePeriod time.Duration) 
 	return procs, survivors, nil
 }
 
-func filterProtectedProcesses(procs []ProcessInfo, currentPID int32, lookupParent func(int32) (int32, error)) []ProcessInfo {
+// FindTerminableProcesses returns the processes TerminateWorktreeProcesses
+// would target: every process whose cwd is inside the worktree except the
+// current process and its ancestors, so a caller running from inside the
+// worktree never counts itself.
+func FindTerminableProcesses(worktreePath string) ([]ProcessInfo, error) {
+	procs, err := FindProcessesInWorktree(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	return filterProtectedProcesses(procs, int32(os.Getpid()), parentPID)
+}
+
+func filterProtectedProcesses(procs []ProcessInfo, currentPID int32, lookupParent func(int32) (int32, error)) ([]ProcessInfo, error) {
 	protected := map[int32]struct{}{
 		currentPID: {},
 	}
@@ -59,7 +71,11 @@ func filterProtectedProcesses(procs []ProcessInfo, currentPID int32, lookupParen
 	for pid := currentPID; pid > 0; {
 		parent, err := lookupParent(pid)
 		if err != nil {
-			return nil
+			// Without the full ancestor chain we cannot tell the caller's own
+			// shell from a termination candidate, so nothing may be killed —
+			// but the caller must be able to distinguish "nothing to kill"
+			// from "the filter gave up".
+			return nil, fmt.Errorf("could not resolve ancestry of process %d: %w", pid, err)
 		}
 		if parent <= 0 {
 			break
@@ -78,7 +94,7 @@ func filterProtectedProcesses(procs []ProcessInfo, currentPID int32, lookupParen
 		}
 		filtered = append(filtered, proc)
 	}
-	return filtered
+	return filtered, nil
 }
 
 func parentPID(pid int32) (int32, error) {

@@ -985,6 +985,73 @@ func TestReturnFromInsideWorktreeDoesNotTerminateCaller(t *testing.T) {
 	}
 }
 
+func TestReturnNeverResetsWorktreeWithSurvivingProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test spawns a TERM-ignoring sh process")
+	}
+	repoDir, homeDir := setupTestRepo(t)
+	env := []string{"SHELL=" + exitShellBin}
+
+	_, getErr, code := runTreehouse(t, repoDir, homeDir, env, "get")
+	if code != 0 {
+		t.Fatalf("get failed (code %d): %s", code, getErr)
+	}
+	wtPath := extractWorktreePath(getErr, homeDir)
+	if wtPath == "" {
+		t.Fatal("could not extract worktree path")
+	}
+
+	// A sentinel file that only survives if return skips the reset.
+	sentinel := filepath.Join(wtPath, "survivor-scratch.txt")
+	if err := os.WriteFile(sentinel, []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A TERM-ignoring process living in the worktree, so return has to
+	// escalate to SIGKILL and then prove the worktree is quiet.
+	holdout := exec.Command("sh", "-c", "trap '' TERM; sleep 60")
+	holdout.Dir = wtPath
+	if err := holdout.Start(); err != nil {
+		t.Skipf("cannot start sh: %v", err)
+	}
+	reaped := make(chan struct{})
+	go func() {
+		_ = holdout.Wait()
+		close(reaped)
+	}()
+	t.Cleanup(func() {
+		_ = holdout.Process.Kill()
+		<-reaped
+	})
+
+	// Give the OS a moment to record the process cwd.
+	time.Sleep(200 * time.Millisecond)
+
+	_, returnErr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force", wtPath)
+	if code == 0 {
+		// A clean return may only happen once the holdout is actually gone
+		// and the worktree really was reset.
+		select {
+		case <-reaped:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("return succeeded while the worktree process was still running: %s", returnErr)
+		}
+		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+			t.Fatalf("return succeeded without resetting the worktree (stat err: %v): %s", err, returnErr)
+		}
+		return
+	}
+
+	// Otherwise return must refuse explicitly, naming the survivors, and must
+	// not have reset the worktree underneath them.
+	if !strings.Contains(returnErr, "still running") {
+		t.Fatalf("expected explicit refusal naming surviving processes, got (code %d): %s", code, returnErr)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("refused return must leave the worktree unreset: %v\n%s", err, returnErr)
+	}
+}
+
 func TestGetDetachesWorktreeWhenLeavingDirty(t *testing.T) {
 	repoDir, homeDir := setupTestRepo(t)
 	gitCmd(t, repoDir, "checkout", "-b", "feature")

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kunchenguid/treehouse/internal/git"
@@ -218,6 +219,17 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 // identifies the worktree's current lease.
 var ErrLeasePreconditionFailed = errors.New("lease precondition failed")
 
+// ErrWorktreeProcessesSurvived reports that a release found processes still
+// running inside the worktree after caller-side termination, so the reset was
+// refused and the slot kept its reservation.
+var ErrWorktreeProcessesSurvived = errors.New("worktree processes still running after termination")
+
+// findTerminableProcesses is stubbed in tests. The release re-scan uses the
+// terminable set — not the raw in-use scan — so that, like termination itself,
+// it exempts the calling process and its ancestors; a `return` run from inside
+// the worktree must not refuse because of the caller's own shell.
+var findTerminableProcesses = process.FindTerminableProcesses
+
 // ReleasePreconditions optionally constrain a release to the current lease.
 // Pointer fields distinguish an omitted condition from an expected empty value.
 type ReleasePreconditions struct {
@@ -272,6 +284,23 @@ func ReleaseConditional(poolDir, worktreePath string, preconditions ReleasePreco
 			if err := beforeReset(); err != nil {
 				return err
 			}
+		}
+		// Mirror destroy's post-termination re-scan (see executeDestroy):
+		// never reset a worktree that still has live processes in it. Anything
+		// found here either survived caller-side termination or started after
+		// the scan that chose the kill targets; resetting under a live writer
+		// would hand a contaminated slot back to the pool. The reservation is
+		// kept so the caller can stop the processes and retry.
+		survivors, err := findTerminableProcesses(worktreePath)
+		if err != nil {
+			return fmt.Errorf("could not verify worktree processes stopped: %w", err)
+		}
+		if len(survivors) > 0 {
+			names := make([]string, len(survivors))
+			for i, p := range survivors {
+				names[i] = p.String()
+			}
+			return fmt.Errorf("%w in %s: %s", ErrWorktreeProcessesSurvived, worktreePath, strings.Join(names, ", "))
 		}
 		if err := git.ResetWorktree(worktreePath, branch); err != nil {
 			return err
