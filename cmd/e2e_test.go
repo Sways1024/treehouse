@@ -1993,3 +1993,33 @@ func TestEnterPrintPathPrintsOnlyPathToStdout(t *testing.T) {
 		t.Errorf("printed path is not a valid worktree: %s (%v)", path, err)
 	}
 }
+
+// TestGetSpawnsLoginShell verifies the subshell receives the -l flag so the
+// user's login profile chain (PATH, prompt, completions) is loaded.
+func TestGetSpawnsLoginShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("login shell flag applies to Unix shells only")
+	}
+
+	repoDir, homeDir := setupTestRepo(t)
+
+	scriptDir := t.TempDir()
+	argvFile := filepath.Join(scriptDir, "argv")
+	script := filepath.Join(scriptDir, "record-shell")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"$@\" > \""+argvFile+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{"SHELL=" + script}
+	if _, getErr, code := runTreehouse(t, repoDir, homeDir, env, "get"); code != 0 {
+		t.Fatalf("treehouse get failed (code %d): %s", code, getErr)
+	}
+
+	argv, err := os.ReadFile(argvFile)
+	if err != nil {
+		t.Fatalf("recorder shell was not invoked: %v", err)
+	}
+	if strings.TrimSpace(string(argv)) != "-l" {
+		t.Errorf("expected shell argv to be exactly -l, got: %q", string(argv))
+	}
+}
