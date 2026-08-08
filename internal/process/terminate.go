@@ -8,22 +8,27 @@ import (
 )
 
 // TerminateWorktreeProcesses finds every process whose cwd is within the given
-// worktree path and terminates them.
+// worktree path (other than this process and its ancestors) and terminates
+// them.
 //
 // On unix it sends SIGTERM, waits up to gracePeriod for processes to exit,
-// then SIGKILLs any survivors. On windows it uses TerminateProcess.
+// SIGKILLs any survivors, then waits a bounded period for the killed
+// processes to actually exit (a zombie awaiting its parent's reap counts as
+// exited: it no longer holds a cwd or file descriptors). On windows it uses
+// TerminateProcess and waits on each process handle up to gracePeriod.
 //
-// Returns the list of processes that were targeted. Errors only if the initial
-// scan fails; individual kill failures (e.g. process already gone) are
-// swallowed.
-func TerminateWorktreeProcesses(worktreePath string, gracePeriod time.Duration) ([]ProcessInfo, error) {
+// Returns the processes that were targeted and any of them still running when
+// the final wait timed out, so callers can refuse to reuse the worktree.
+// Errors only if the initial scan fails; individual kill failures (e.g.
+// process already gone) are swallowed.
+func TerminateWorktreeProcesses(worktreePath string, gracePeriod time.Duration) (targeted, survivors []ProcessInfo, err error) {
 	procs, err := FindProcessesInWorktree(worktreePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	procs = filterProtectedProcesses(procs, int32(os.Getpid()), parentPID)
 	if len(procs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	pids := make([]int32, len(procs))
@@ -31,8 +36,19 @@ func TerminateWorktreeProcesses(worktreePath string, gracePeriod time.Duration) 
 		pids[i] = p.PID
 	}
 
-	terminate(pids, gracePeriod)
-	return procs, nil
+	surviving := terminate(pids, gracePeriod)
+	if len(surviving) > 0 {
+		alive := make(map[int32]struct{}, len(surviving))
+		for _, pid := range surviving {
+			alive[pid] = struct{}{}
+		}
+		for _, p := range procs {
+			if _, ok := alive[p.PID]; ok {
+				survivors = append(survivors, p)
+			}
+		}
+	}
+	return procs, survivors, nil
 }
 
 func filterProtectedProcesses(procs []ProcessInfo, currentPID int32, lookupParent func(int32) (int32, error)) []ProcessInfo {

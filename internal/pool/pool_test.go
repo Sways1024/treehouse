@@ -635,12 +635,12 @@ func TestDestroyWorktree_LeasedProcessRequiresIncludeInUse(t *testing.T) {
 		}
 		return nil, nil
 	}
-	terminateWorktreeProcesses = func(path string, _ time.Duration) ([]process.ProcessInfo, error) {
+	terminateWorktreeProcesses = func(path string, _ time.Duration) ([]process.ProcessInfo, []process.ProcessInfo, error) {
 		if path == wtPath && processRunning {
 			processRunning = false
-			return []process.ProcessInfo{fakeProcess}, nil
+			return []process.ProcessInfo{fakeProcess}, nil, nil
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	t.Cleanup(func() {
 		findProcessesInWorktree = oldFindProcesses

@@ -140,7 +140,7 @@ func getLeaseRunE(repoRoot, poolDir string, cfg config.Config) error {
 // worktree. Called before returning a worktree to the pool so detached tools
 // (e.g. opencode servers that ignore SIGHUP) don't keep holding the worktree.
 func killLingeringProcesses(wtPath string) {
-	killed, err := process.TerminateWorktreeProcesses(wtPath, 2*time.Second)
+	killed, survivors, err := process.TerminateWorktreeProcesses(wtPath, 2*time.Second)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "🌳 Warning: failed to scan for lingering processes: %v\n", err)
 		return
@@ -148,9 +148,16 @@ func killLingeringProcesses(wtPath string) {
 	if len(killed) == 0 {
 		return
 	}
-	names := make([]string, len(killed))
-	for i, p := range killed {
+	fmt.Fprintf(os.Stderr, "🌳 Terminated lingering processes: %s\n", joinProcessNames(killed))
+	if len(survivors) > 0 {
+		fmt.Fprintf(os.Stderr, "🌳 Warning: processes still running after termination: %s\n", joinProcessNames(survivors))
+	}
+}
+
+func joinProcessNames(procs []process.ProcessInfo) string {
+	names := make([]string, len(procs))
+	for i, p := range procs {
 		names[i] = p.String()
 	}
-	fmt.Fprintf(os.Stderr, "🌳 Terminated lingering processes: %s\n", strings.Join(names, ", "))
+	return strings.Join(names, ", ")
 }
