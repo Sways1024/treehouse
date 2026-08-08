@@ -257,6 +257,14 @@ func IsHeadMergedIntoDefault(repoRoot, worktreePath string) (bool, string, error
 	return merged, ref, err
 }
 
+// IsHeadMergedIntoBranch reports whether worktreePath's HEAD is an ancestor of
+// the ref a reset of branch would move the worktree to (see branchRef). It is
+// the safety predicate for reusing a pooled worktree: if HEAD is not contained
+// in the reset target, resetting would make committed work unreachable.
+func IsHeadMergedIntoBranch(worktreePath, repoRoot, branch string) (bool, error) {
+	return IsHeadMergedIntoRef(worktreePath, branchRef(repoRoot, branch))
+}
+
 // IsHeadMergedIntoRef reports whether worktreePath's HEAD is an ancestor of ref.
 func IsHeadMergedIntoRef(worktreePath, ref string) (bool, error) {
 	cmd := exec.Command("git", "merge-base", "--is-ancestor", "HEAD", ref)

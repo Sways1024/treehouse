@@ -65,6 +65,19 @@ func setupLocalRepo(t *testing.T) (repoDir, poolDir string) {
 	return repoDir, poolDir
 }
 
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %s failed: %v", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -155,6 +168,87 @@ func TestAcquire_DoesNotReuseWorktreeReservedByPostCreateHook(t *testing.T) {
 	acquired := strings.TrimSpace(string(acquiredData))
 	if acquired == wtPath {
 		t.Fatalf("hook acquire reused reserved worktree %s", wtPath)
+	}
+}
+
+func TestAcquire_SkipsCleanWorktreeAheadOfDefault(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	// Commit unlanded work inside the slot: the working tree is clean, but
+	// HEAD now carries a commit not merged into the default branch.
+	if err := os.WriteFile(filepath.Join(wtPath, "work.txt"), []byte("unlanded\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	runGit(t, wtPath, "add", ".")
+	runGit(t, wtPath, "commit", "-m", "unlanded work")
+	unlandedSHA := gitOutput(t, wtPath, "rev-parse", "HEAD")
+
+	// Simulate the owner process dying (e.g. a host reboot leaving a stale
+	// pid): identity mismatch makes the slot read as available.
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	state.Worktrees[0].OwnerPID = int32(os.Getpid())
+	state.Worktrees[0].OwnerStartedAt = 1
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	next, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if next == wtPath {
+		t.Fatalf("acquire reused slot %s holding unlanded commits", wtPath)
+	}
+	if got := gitOutput(t, wtPath, "rev-parse", "HEAD"); got != unlandedSHA {
+		t.Fatalf("unlanded commit was destroyed: HEAD = %s, want %s", got, unlandedSHA)
+	}
+}
+
+func TestAcquire_SkipsSlotWhenMergeCheckFails(t *testing.T) {
+	// Local-only repository: corrupting one slot's HEAD must not disturb the
+	// fetch a remote-backed acquire would run.
+	repoDir, poolDir := setupLocalRepo(t)
+
+	wtPath, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	state.Worktrees[0].OwnerPID = int32(os.Getpid())
+	state.Worktrees[0].OwnerStartedAt = 1
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	// Corrupt the slot's HEAD so ancestry cannot be determined. The merge
+	// safety check must fail closed and leave the slot untouched.
+	gitFile, err := os.ReadFile(filepath.Join(wtPath, ".git"))
+	if err != nil {
+		t.Fatalf("reading worktree .git file failed: %v", err)
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(gitFile)), "gitdir:"))
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatalf("corrupting worktree HEAD failed: %v", err)
+	}
+
+	next, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if next == wtPath {
+		t.Fatalf("acquire reused slot %s whose merge check cannot succeed", wtPath)
 	}
 }
 

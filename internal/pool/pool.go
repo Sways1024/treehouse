@@ -114,6 +114,7 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 		state = healState(state)
 
 		// Try to find an available worktree (clean, not in-use, not leased)
+		unlanded := 0
 		for i, wt := range state.Worktrees {
 			if wt.Destroying || wt.Leased || ownerAlive(wt) {
 				continue
@@ -124,6 +125,16 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			}
 			dirty, _ := git.IsDirty(wt.Path)
 			if dirty {
+				continue
+			}
+			// A clean slot can still hold committed-but-unlanded work, e.g.
+			// when its owner process died before the commits landed. Resetting
+			// would make those commits unreachable, so only reuse a slot whose
+			// HEAD is already contained in the ref the reset targets, and fail
+			// closed when that cannot be verified.
+			merged, err := git.IsHeadMergedIntoBranch(wt.Path, repoRoot, branch)
+			if err != nil || !merged {
+				unlanded++
 				continue
 			}
 			// Found an available one — reset it
@@ -143,6 +154,9 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 
 		// No available worktree — create new if pool allows
 		if len(state.Worktrees) >= poolSize {
+			if unlanded > 0 {
+				return fmt.Errorf("all %d worktrees are in use, dirty, or hold unlanded commits (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
+			}
 			return fmt.Errorf("all %d worktrees are in use or dirty (max_trees = %d). Run 'treehouse status' to see details, or increase max_trees in treehouse.toml", len(state.Worktrees), poolSize)
 		}
 
