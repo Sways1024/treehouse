@@ -2003,6 +2003,197 @@ func TestList_ShowsLeasedState(t *testing.T) {
 	}
 }
 
+func TestList_MarksLeaseWithDeadHolderExpired(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "claude")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	if state.Worktrees[0].HolderPID != int32(os.Getpid()) || state.Worktrees[0].HolderStartedAt == 0 {
+		t.Fatalf("expected lease to record the acquiring process identity, got %#v", state.Worktrees[0])
+	}
+	// Simulate the holder process dying: same pid, mismatched start time.
+	state.Worktrees[0].HolderStartedAt = 1
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	statuses, err := List(poolDir)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Path != wtPath {
+		t.Fatalf("expected one leased worktree, got %#v", statuses)
+	}
+	if statuses[0].Status != StatusLeased {
+		t.Fatalf("expected leased status, got %q", statuses[0].Status)
+	}
+	if !statuses[0].HolderGone {
+		t.Fatalf("expected dead-holder lease to be marked HolderGone, got %#v", statuses[0])
+	}
+}
+
+func TestList_TreatsLeaseWithoutHolderIdentityAsLive(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "legacy")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	// Simulate a state file written before holder identity existed.
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	state.Worktrees[0].HolderPID = 0
+	state.Worktrees[0].HolderStartedAt = 0
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	statuses, err := List(poolDir)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Path != wtPath || statuses[0].Status != StatusLeased {
+		t.Fatalf("expected one leased worktree, got %#v", statuses)
+	}
+	if statuses[0].HolderGone {
+		t.Fatalf("lease without holder identity must never be marked HolderGone, got %#v", statuses[0])
+	}
+}
+
+func TestPrune_ReclaimsExpiredLeaseWhenCleanAndMerged(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "claude")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	state.Worktrees[0].HolderStartedAt = 1 // provably dead holder
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	result, err := Prune(repoDir, poolDir, false, nil)
+	if err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+	if len(result.Pruned) != 1 || result.Pruned[0].Path != wtPath {
+		t.Fatalf("expected expired lease to be reclaimed, got %#v", result)
+	}
+	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected expired-lease worktree to be removed, got err %v", err)
+	}
+
+	state, err = ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	if len(state.Worktrees) != 0 {
+		t.Fatalf("expected expired lease entry to be removed from state, got %#v", state.Worktrees)
+	}
+}
+
+func TestPrune_KeepsExpiredLeaseWithUnlandedCommits(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	wtPath, err := AcquireLease(repoDir, poolDir, 4, nil, "claude")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	// Commit unlanded work: the tree is clean but ahead of the default branch.
+	if err := os.WriteFile(filepath.Join(wtPath, "work.txt"), []byte("unlanded\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	runGit(t, wtPath, "add", ".")
+	runGit(t, wtPath, "commit", "-m", "unlanded work")
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	state.Worktrees[0].HolderStartedAt = 1 // provably dead holder
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+
+	result, err := Prune(repoDir, poolDir, false, nil)
+	if err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+	if len(result.Pruned) != 0 {
+		t.Fatalf("expired lease with unlanded commits must not be pruned, got %#v", result.Pruned)
+	}
+	if !hasSkippedReason(result.Skipped, wtPath, "not merged") {
+		t.Fatalf("expected unmerged skip for expired lease, got %#v", result.Skipped)
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		t.Fatalf("expected expired-lease worktree to remain: %v", err)
+	}
+
+	state, err = ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased {
+		t.Fatalf("expected lease to persist on kept worktree, got %#v", state.Worktrees)
+	}
+}
+
+func TestAcquire_SkipsLeaseWithLiveHolder(t *testing.T) {
+	repoDir, poolDir := setupRepo(t)
+
+	leased, err := AcquireLease(repoDir, poolDir, 4, nil, "claude")
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+
+	// The holder (this test process) is alive: acquire must skip the lease.
+	next, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if next == leased {
+		t.Fatalf("acquire reused leased worktree %s with a live holder", leased)
+	}
+
+	// Even a provably dead holder never makes a lease acquirable: reclamation
+	// happens through prune only.
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatalf("ReadState failed: %v", err)
+	}
+	for i := range state.Worktrees {
+		if state.Worktrees[i].Path == leased {
+			state.Worktrees[i].HolderStartedAt = 1
+		}
+	}
+	if err := WriteState(poolDir, state); err != nil {
+		t.Fatalf("WriteState failed: %v", err)
+	}
+	again, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	if again == leased {
+		t.Fatalf("acquire reused leased worktree %s despite dead holder", leased)
+	}
+}
+
 func TestHealState_PreservesLease(t *testing.T) {
 	repoDir, poolDir := setupRepo(t)
 

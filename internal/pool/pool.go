@@ -34,6 +34,10 @@ type WorktreeStatus struct {
 	LeaseHolder string
 	// LeasedAt records when the current lease was acquired.
 	LeasedAt time.Time
+	// HolderGone reports that a leased worktree's recorded holder process is
+	// provably dead. It is never set for leases without recorded holder
+	// identity, which cannot be verified and are treated as live.
+	HolderGone bool
 }
 
 // LeaseInfo is the stable machine-readable identity of one lease acquisition.
@@ -220,6 +224,17 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 		wt.LeaseID = leaseID
 		wt.LeaseHolder = opts.leaseHolder
 		wt.LeasedAt = time.Now()
+		// Record the acquiring process identity so a lease whose holder is
+		// provably dead can be surfaced by status and reclaimed by prune. If
+		// the identity cannot be determined, leave it unset and the lease keeps
+		// the legacy never-expires semantics.
+		wt.HolderPID = 0
+		wt.HolderStartedAt = 0
+		pid := int32(os.Getpid())
+		if startedAt, ok := process.StartedAt(pid); ok {
+			wt.HolderPID = pid
+			wt.HolderStartedAt = startedAt
+		}
 		// A lease is process-independent, so it carries no owner reservation.
 		wt.OwnerPID = 0
 		wt.OwnerStartedAt = 0
@@ -367,6 +382,7 @@ func List(poolDir string) ([]WorktreeStatus, error) {
 				ws.LeaseID = wt.LeaseID
 				ws.LeaseHolder = wt.LeaseHolder
 				ws.LeasedAt = wt.LeasedAt
+				ws.HolderGone = !leaseHolderAlive(wt)
 			} else if ownerAlive(wt) {
 				ws.Status = StatusInUse
 			} else if len(procs) > 0 {
@@ -423,6 +439,27 @@ func ownerAlive(wt WorktreeEntry) bool {
 	return ok && startedAt == wt.OwnerStartedAt
 }
 
+// leaseHolderAlive reports whether the process that acquired wt's lease may
+// still be alive. Missing holder identity (state written before holder
+// tracking, or conservatively recovered state) cannot be verified and is
+// treated as alive, so those leases keep their legacy never-expires semantics.
+func leaseHolderAlive(wt WorktreeEntry) bool {
+	if wt.HolderPID == 0 || wt.HolderStartedAt == 0 {
+		return true
+	}
+	startedAt, ok := process.StartedAt(wt.HolderPID)
+	return ok && startedAt == wt.HolderStartedAt
+}
+
+// leaseProtected reports whether a durable lease still shields wt from prune.
+// A lease whose recorded holder is provably dead no longer blocks reclamation;
+// the worktree instead flows through prune's normal clean+merged safety checks,
+// which keep dirty or unlanded trees untouched. Acquire never hands out a
+// leased worktree, dead holder or not: reclamation happens through prune only.
+func leaseProtected(wt WorktreeEntry) bool {
+	return wt.Leased && leaseHolderAlive(wt)
+}
+
 func reserveOwner(wt *WorktreeEntry) error {
 	pid := int32(os.Getpid())
 	startedAt, ok := process.StartedAt(pid)
@@ -440,6 +477,8 @@ func clearLease(wt *WorktreeEntry) {
 	wt.LeaseID = ""
 	wt.LeaseHolder = ""
 	wt.LeasedAt = time.Time{}
+	wt.HolderPID = 0
+	wt.HolderStartedAt = 0
 }
 
 func sameDestroyReservation(current, reserved WorktreeEntry) bool {

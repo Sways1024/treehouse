@@ -607,14 +607,31 @@ func TestLeasedWorktreeSkippedByGetAndPrune(t *testing.T) {
 		t.Fatalf("get handed out the leased worktree %s", leasedPath)
 	}
 
-	// prune must never remove the leased worktree, even with no process inside.
+	// The CLI process that took the lease has exited, so the recorded holder
+	// is provably gone; status surfaces the expired lease instead of hiding it.
+	statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status")
+	if code != 0 {
+		t.Fatalf("status failed (code %d): %s", code, statusErr)
+	}
+	if !strings.Contains(statusOut, "holder gone") {
+		t.Fatalf("expected status to surface the dead lease holder, got:\n%s", statusOut)
+	}
+
+	// Even with its holder gone, a lease still protects resumable work: give
+	// the leased tree an unlanded commit and prune must keep it.
+	if err := os.WriteFile(filepath.Join(leasedPath, "unlanded.txt"), []byte("unlanded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, leasedPath, "add", ".")
+	gitCmd(t, leasedPath, "commit", "-m", "unlanded work")
+
 	pruneOut, pruneErr, code := runTreehouse(t, repoDir, homeDir, nil, "prune", "--yes")
 	if code != 0 {
 		t.Fatalf("prune --yes failed (code %d): %s", code, pruneErr)
 	}
 	prettyLeased := "~" + leasedPath[len(homeDir):]
-	if strings.Contains(pruneOut, prettyLeased) {
-		t.Fatalf("prune listed the leased worktree %s:\n%s", prettyLeased, pruneOut)
+	if !strings.Contains(pruneOut, "unmerged") || !strings.Contains(pruneOut, prettyLeased) {
+		t.Fatalf("expected prune to keep and report the unlanded leased worktree %s, got:\n%s", prettyLeased, pruneOut)
 	}
 	if _, err := os.Stat(leasedPath); err != nil {
 		t.Fatalf("prune removed leased worktree %s: %v", leasedPath, err)
